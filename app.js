@@ -8,6 +8,9 @@ const MN_URL = 'https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/
 const EXTRACTOR = 'mobilenet-v2-alpha1-l2-square-v1';
 const CLASSES = 4, EPOCHS = 60, MAX_SAMPLES = 100, HIDDEN_UNITS = 32;
 const LOCAL_KEY = 'wayin-model-v1';
+const DATA_DB = 'wayin-lab-v2';
+let labDB = null, saveQueue = Promise.resolve();
+let storageFailed = false;
 // Optional: set to './wayin-model.json' only for an approved, separately validated model.
 const PUBLISHED_MODEL_URL = '';
 // Keys must match the exact class name and visit purpose (office / meeting / event).
@@ -55,16 +58,16 @@ function drawClasses(){
       if(!value || names.some((n,i)=>i!==c && n===value)){
         $('name'+c).value=names[c]; say('클래스 이름은 비어 있거나 중복될 수 없습니다.');return;
       }
-      names[c]=value; refreshLabels(); controls();
+      names[c]=value; refreshLabels(); controls(); void saveDataset();
     };
     record.onclick=()=>runExclusive(async()=>{
       if(!sourceReady())throw new Error('먼저 사진을 입력하세요.');
       if(data[c].length>=MAX_SAMPLES)throw new Error('클래스별 최대 100장입니다.');
-      const f=await extract(getSource()); data[c].push(f); dataChanged(); say(`${names[c]}: ${data[c].length}장 기록 완료`);
+      const f=await extract(getSource()); data[c].push(f); dataChanged(); await saveDataset(); say(`${names[c]}: ${data[c].length}장 기록 완료`);
     });
     upload.onclick=()=>file.click();
     file.onchange=()=>{const list=Array.from(file.files);file.value='';if(list.length)runExclusive(()=>addFiles(c,list));};
-    remove.onclick=()=>{if(busy)return;data[c].pop();dataChanged();say(`${names[c]} 마지막 기록을 삭제했습니다.`);controls();};
+    remove.onclick=()=>{if(busy)return;data[c].pop();dataChanged();void saveDataset();say(`${names[c]} 마지막 기록을 삭제했습니다.`);controls();};
   }
 }
 function refreshLabels(){
@@ -109,7 +112,7 @@ function controls(){
   $('guide').disabled=busy||$('confirmed').value===''||$('destination').value==='';
 }
 function hasLocal(){try{return !!localStorage.getItem(LOCAL_KEY);}catch{return false;}}
-function changeTarget(value){const n=Number(value);if(!Number.isInteger(n)||n<3||n>100){$('target').value=target;say('목표는 3~100장 사이의 정수입니다.');return;}target=n;$('target').value=n;controls();}
+function changeTarget(value){const n=Number(value);if(!Number.isInteger(n)||n<3||n>100){$('target').value=target;say('목표는 3~100장 사이의 정수입니다.');return;}target=n;$('target').value=n;controls();void saveDataset();}
 $('target').onchange=()=>changeTarget($('target').value);
 [5,10,20].forEach(n=>$('goal'+n).onclick=()=>changeTarget(n));
 function selectTab(next){
@@ -148,6 +151,7 @@ async function initialize(){
     const blank=make('canvas',{width:224,height:224});
     const t=extractor.infer(blank,true);featureSize=t.size;t.dispose();
     if(!featureSize)throw new Error('이미지 특징 크기를 확인하지 못했습니다.');
+    if(data.some(rows=>rows.some(v=>v.length!==featureSize)))throw new Error('저장된 특징 데이터의 크기가 현재 모델과 다릅니다. 수집 데이터를 초기화한 뒤 다시 시도하세요.');
   })();
   try{await initialization;}catch(e){extractor=null;throw e;}finally{initialization=null;}
 }
@@ -188,7 +192,7 @@ async function addFiles(c,files){
   for(let i=0;i<list.length;i++){
     say(`${names[c]} · 사진 ${i+1}/${list.length} 처리 중…`);
     let img;try{img=await readImage(list[i]);}catch{failed++;continue;}
-    try{data[c].push(await extract(img));ok++;dataChanged();}catch(e){failed++;if(!extractor)throw e;}
+    try{data[c].push(await extract(img));ok++;dataChanged();await saveDataset();}catch(e){failed++;if(!extractor)throw e;}
     controls();if(tf)await tf.nextFrame();
   }
   say(`${names[c]}: ${ok}장 추가${failed?` · ${failed}장 실패`:''}${files.length>list.length?' · 100장 제한 적용':''}`);
@@ -215,7 +219,7 @@ $('stop').onclick=()=>{stopCamera();say('카메라를 껐습니다. 수집된 �
 document.addEventListener('visibilitychange',()=>{if(document.hidden){stopCamera();}});
 window.addEventListener('pagehide',stopCamera);
 function dataChanged(){if(modelMeta)modelMeta.dirty=true;$('training').textContent='학습 데이터가 변경되었습니다. 다시 학습하면 반영됩니다.';}
-$('resetData').onclick=()=>{if(busy||!confirm('수집한 특징 데이터를 삭제할까요? 현재 모델은 유지됩니다.'))return;data.forEach(a=>a.length=0);dataChanged();controls();say('수집 데이터를 초기화했습니다.');};
+$('resetData').onclick=()=>{if(busy||!confirm('수집한 특징 데이터를 삭제할까요? 현재 모델은 유지됩니다.'))return;data.forEach(a=>a.length=0);dataChanged();void saveDataset();controls();say('수집 데이터를 초기화했습니다.');};
 function buildModel(dim){
   const m=tf.sequential();m.add(tf.layers.dense({inputShape:[dim],units:HIDDEN_UNITS,activation:'relu',kernelRegularizer:tf.regularizers.l2({l2:0.0001})}));
   m.add(tf.layers.dense({units:CLASSES,activation:'softmax'}));return m;
@@ -327,6 +331,49 @@ async function loadApprovedPublishedModel(){
   if(!PUBLISHED_MODEL_URL)return;
   await runExclusive(async()=>{const res=await fetch(PUBLISHED_MODEL_URL,{cache:'no-cache'});if(!res.ok)throw new Error('배포 모델을 불러올 수 없습니다.');await unpackModel(await res.text(),'배포 모델');selectTab('predict');say('배포된 모델을 불러왔습니다.');});
 }
-// Initial screen.
-drawClasses();refreshLabels();controls();
-if(PUBLISHED_MODEL_URL)loadApprovedPublishedModel();
+// Persistent local lab dataset. Only labeled feature vectors, names and settings are stored.
+function storageStatus(message){$('datasetStatus').textContent=message;}
+function openDatasetDB(){
+  return new Promise((resolve,reject)=>{
+    if(!window.indexedDB)return reject(new Error('IndexedDB를 지원하지 않는 브라우저입니다.'));
+    const req=indexedDB.open(DATA_DB,1);
+    req.onupgradeneeded=()=>req.result.createObjectStore('lab');
+    req.onsuccess=()=>resolve(req.result);
+    req.onerror=()=>reject(req.error||new Error('저장소를 열지 못했습니다.'));
+    req.onblocked=()=>reject(new Error('다른 탭에서 저장소를 사용 중입니다.'));
+  });
+}
+function readDataset(){return new Promise((resolve,reject)=>{
+  const tx=labDB.transaction('lab','readonly'),req=tx.objectStore('lab').get('dataset');
+  req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);
+});}
+function writeDataset(snapshot){return new Promise((resolve,reject)=>{
+  const tx=labDB.transaction('lab','readwrite');tx.objectStore('lab').put(snapshot,'dataset');
+  tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||new Error('저장이 취소되었습니다.'));
+});}
+function saveDataset(){
+  if(!labDB){storageStatus('자동 저장 불가 · 이 탭을 닫거나 새로고침하면 데이터가 사라질 수 있습니다.');return Promise.resolve();}
+  const snapshot={version:1,extractor:EXTRACTOR,names:[...names],target,rows:data.map(a=>a.slice())};
+  storageStatus('학습 데이터 저장 중…');
+  saveQueue=saveQueue.then(()=>writeDataset(snapshot)).then(()=>{
+    storageFailed=false;storageStatus(`자동 저장 완료 · ${snapshot.rows.reduce((n,a)=>n+a.length,0)}장 · 이 브라우저에 저장됨`);
+  }).catch(()=>{storageFailed=true;storageStatus('자동 저장 실패 · 브라우저 저장 공간 및 권한을 확인하세요. 현재 탭의 데이터는 유지됩니다.');});
+  return saveQueue;
+}
+async function restoreDataset(){
+  labDB=await openDatasetDB();const saved=await readDataset();
+  if(!saved){storageStatus('자동 저장 준비 완료 · 사진을 분류하면 이 브라우저에 저장됩니다.');return;}
+  const valid=saved.version===1&&saved.extractor===EXTRACTOR&&Array.isArray(saved.names)&&saved.names.length===CLASSES&&saved.names.every(n=>typeof n==='string'&&n.trim()&&n.length<=24)&&new Set(saved.names).size===CLASSES&&Number.isInteger(saved.target)&&saved.target>=3&&saved.target<=100&&Array.isArray(saved.rows)&&saved.rows.length===CLASSES&&saved.rows.every(a=>Array.isArray(a)&&a.length<=MAX_SAMPLES&&a.every(v=>v instanceof Float32Array&&v.length>0&&v.length<=4096&&v.every(Number.isFinite)));
+  if(!valid)throw new Error('이전 저장 데이터의 형식을 확인할 수 없습니다.');
+  saved.names.forEach((n,i)=>{names[i]=n;$('name'+i).value=n;});
+  saved.rows.forEach((a,i)=>{data[i].push(...a);});target=saved.target;$('target').value=target;
+  refreshLabels();storageStatus(`자동 복원 완료 · ${total()}장 · 클래스 이름과 목표 포함`);
+  say('이 브라우저에 저장된 라벨링 데이터를 불러왔습니다.');
+}
+async function boot(){
+  drawClasses();refreshLabels();busy=true;controls();
+  try{await restoreDataset();}catch(e){labDB=null;storageStatus(`자동 저장을 사용할 수 없습니다: ${e.message||e}. 현재 탭에서만 데이터가 유지됩니다.`);}
+  finally{busy=false;controls();}
+  if(PUBLISHED_MODEL_URL)loadApprovedPublishedModel();
+}
+boot();
